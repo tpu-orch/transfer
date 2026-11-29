@@ -6,7 +6,7 @@
 
 Worker по умолчанию включен. Перед запуском укажите в `.env` адрес внешнего Kafka кластера в `KAFKA_BOOTSTRAP_SERVERS` (например, `broker.example.com:9092`). Для кластера с SASL задайте `KAFKA_SECURITY_PROTOCOL=SASL_SSL`, `KAFKA_SASL_MECHANISM`, `KAFKA_SASL_USERNAME` и `KAFKA_SASL_PASSWORD`. Названия топиков и consumer group также настраиваются через `.env`; полный список есть в `.env.example`. Если Kafka пока недоступна, задайте `KAFKA_ENABLED=false`.
 
-Входящие топики `transfer.booking` и `transfer.booking.cancel`; исходящие `transfer.booking-status` и `transfer.cancellation-result`. Успешное бронирование сразу получает статус `CONFIRMED`. Повтор команды с тем же `compositeBookingId` не создаёт новое бронирование. Некорректные сообщения журналируются и подтверждаются, ошибки обработки/публикации оставляются Kafka для повторной доставки.
+Входящие топики `transfer.booking` и `transfer.booking.cancel`; исходящие `transfer.booking-status` и `transfer.cancellation-result`. При недоступности Kafka worker повторяет подключение с увеличением задержки от 1 до 30 секунд. Успешное бронирование сразу получает статус `CONFIRMED`. Повтор команды с тем же `compositeBookingId` не создаёт новое бронирование. Некорректные сообщения журналируются и подтверждаются, ошибки обработки/публикации оставляются Kafka для повторной доставки.
 
 ## Запуск через Docker Compose
 

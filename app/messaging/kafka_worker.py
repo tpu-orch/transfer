@@ -1,5 +1,7 @@
 import json
 import logging
+import asyncio
+import time
 from datetime import datetime
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
@@ -85,7 +87,7 @@ def _cancellation_result(command: CancelCommand) -> dict:
     return result
 
 
-async def run_kafka_worker() -> None:
+async def _run_worker_session() -> None:
     security = {"security_protocol": settings.kafka_security_protocol}
     if settings.kafka_sasl_mechanism:
         security.update(sasl_mechanism=settings.kafka_sasl_mechanism,
@@ -100,9 +102,14 @@ async def run_kafka_worker() -> None:
     consumer = AIOKafkaConsumer(settings.kafka_booking_topic, settings.kafka_cancel_topic,
         bootstrap_servers=settings.kafka_bootstrap_servers, group_id=settings.kafka_group_id,
         enable_auto_commit=False, **security)
-    await producer.start()
-    await consumer.start()
+    producer_started = False
+    consumer_started = False
     try:
+        await producer.start()
+        producer_started = True
+        await consumer.start()
+        consumer_started = True
+        logger.info("Connected to Kafka at %s", settings.kafka_bootstrap_servers)
         async for message in consumer:
             try:
                 payload = json.loads(message.value)
@@ -119,6 +126,30 @@ async def run_kafka_worker() -> None:
                 await consumer.commit()
             except Exception:
                 logger.exception("Kafka message processing failed; it will be retried")
+                raise
     finally:
-        await consumer.stop()
-        await producer.stop()
+        try:
+            if consumer_started:
+                await consumer.stop()
+        finally:
+            if producer_started:
+                await producer.stop()
+
+
+async def run_kafka_worker() -> None:
+    """Keep Kafka processing alive and reconnect with capped exponential backoff."""
+    retry_delay = 1
+    while True:
+        session_started = time.monotonic()
+        try:
+            await _run_worker_session()
+            logger.warning("Kafka worker session ended; reconnecting")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Kafka worker disconnected; reconnecting in %s seconds", retry_delay)
+
+        if time.monotonic() - session_started >= 60:
+            retry_delay = 1
+        await asyncio.sleep(retry_delay)
+        retry_delay = min(retry_delay * 2, 30)
