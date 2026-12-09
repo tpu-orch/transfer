@@ -26,6 +26,7 @@ jobs:
           POSTGRES_PORT=5432
           DB_HOST=localhost
           CURRENCY=RUB
+          KAFKA_ENABLED=false
           EOF
 
           export COMPOSE_PROJECT_NAME="transfer-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -46,6 +47,13 @@ jobs:
           docker compose logs
           echo "API documentation had not responded within 60 seconds and 30 attempts."
           exit 1
+
+      - name: Check quote against seeded PostgreSQL data
+        run: |
+          start="$(date -u -d tomorrow +%Y-%m-%dT12:00:00Z)"
+          curl --fail --silent --show-error http://localhost:8000/transfers/quote \
+            --json "{\"start_datetime\":\"$start\",\"start_latitude\":55.7558,\"start_longitude\":37.6173,\"end_latitude\":55.7658,\"end_longitude\":37.6273}" \
+            | python3 -c 'import json, sys; data = json.load(sys.stdin); assert data["distance_km"] > 0 and data["tariffs"]'
 
       - name: stop services and remove test data
         if: always()

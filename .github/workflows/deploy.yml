@@ -74,6 +74,12 @@ jobs:
               echo "Create $DEPLOY_PATH/.env with the production settings before deploying." >&2
               exit 1
             fi
+            cd "$DEPLOY_PATH"
+            settings=$(printf 'services: {}\n' | docker compose --env-file .env -f - config --environment)
+            broker=$(printf '%s\n' "$settings" | sed -n 's/^KAFKA_BOOTSTRAP_SERVERS=//p')
+            case "$broker" in
+              ''|localhost|localhost:*|127.*|\[::1\]*) echo 'Set KAFKA_BOOTSTRAP_SERVERS to the shared broker in .env' >&2; exit 1 ;;
+            esac
 
       - name: Upload production Compose files
         uses: appleboy/scp-action@v1.0.0
@@ -111,4 +117,12 @@ jobs:
             fi
 
             IMAGE_REF="$IMAGE_REF" docker compose -f docker-compose.prod.yml pull api
-            IMAGE_REF="$IMAGE_REF" docker compose -f docker-compose.prod.yml up -d --no-build --remove-orphans
+            if docker container inspect transfer-postgres >/dev/null 2>&1; then
+              if [ "$(docker inspect --format '{{.State.Health.Status}}' transfer-postgres)" != healthy ]; then
+                echo 'Transfer PostgreSQL must be healthy before updating the application' >&2
+                exit 1
+              fi
+              IMAGE_REF="$IMAGE_REF" docker compose -f docker-compose.prod.yml up -d --no-build --no-deps --wait --wait-timeout 120 api
+            else
+              IMAGE_REF="$IMAGE_REF" docker compose -f docker-compose.prod.yml up -d --no-build --wait --wait-timeout 120
+            fi
