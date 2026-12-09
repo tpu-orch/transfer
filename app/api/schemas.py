@@ -27,7 +27,7 @@ class TransferQuoteResponse(BaseModel):
 class TransferBookingResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
-    booking_id: int = Field(validation_alias="id")
+    booking_id: int
     tariff_id: int
     tariff_name: str
     start_datetime: datetime
