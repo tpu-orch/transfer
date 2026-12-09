@@ -2,12 +2,11 @@ import json
 import logging
 import asyncio
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, TopicPartition
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import select
-from sqlalchemy.orm import joinedload
+from sqlalchemy import select, text
 
 from app.api.schemas import TransferQuoteRequest
 from app.core.config import settings
@@ -18,34 +17,37 @@ from app.services.quotes import calculate_quote
 logger = logging.getLogger(__name__)
 
 
-class BookCommand(BaseModel):
-    compositeBookingId: int
-    tariff_id: int
-    start_datetime: datetime
-    start_latitude: float = Field(ge=-90, le=90)
-    start_longitude: float = Field(ge=-180, le=180)
-    end_latitude: float = Field(ge=-90, le=90)
-    end_longitude: float = Field(ge=-180, le=180)
+class BookCommand(TransferQuoteRequest):
+    compositeBookingId: int = Field(strict=True, gt=0, le=2**63 - 1)
+    tariff_id: int = Field(strict=True, gt=0, le=2**63 - 1)
 
 
 class CancelCommand(BaseModel):
-    compositeBookingId: int
-    bookingId: int
+    compositeBookingId: int = Field(strict=True, gt=0, le=2**63 - 1)
+    bookingId: int = Field(strict=True, gt=0, le=2**63 - 1)
 
 
 def _booking_result(command: BookCommand) -> dict:
     with SessionLocal() as db:
-        prior = db.scalar(select(Booking).options(joinedload(Booking.tariff)).where(
+        db.execute(text("SELECT pg_advisory_xact_lock(CAST(:id AS bigint))"), {"id": command.compositeBookingId})
+        result = {"compositeBookingId": command.compositeBookingId, "bookingId": 0,
+                  "tariff_id": command.tariff_id, "start_datetime": command.start_datetime.isoformat(),
+                  "calculated_price": 0.0, "bookingStatus": "REJECTED"}
+        prior = db.scalar(select(Booking).where(
             Booking.composite_booking_id == command.compositeBookingId))
         if prior:
+            if any(getattr(prior, name) != value for name, value in
+                   command.model_dump(exclude={"compositeBookingId"}).items()):
+                return {**result, "rejectionReason": "Booking payload differs from the original command"}
+            if prior.booking_status != "CONFIRMED":
+                return {**result, "rejectionReason": "Booking is no longer confirmed"}
             return {"compositeBookingId": command.compositeBookingId, "bookingId": prior.id,
                     "tariff_id": prior.tariff_id, "start_datetime": prior.start_datetime.isoformat(),
                     "calculated_price": float(prior.calculated_price), "bookingStatus": prior.booking_status,
                     "created_at": prior.created_at.isoformat() if prior.created_at else None}
 
-        result = {"compositeBookingId": command.compositeBookingId, "bookingId": 0,
-                  "tariff_id": command.tariff_id, "start_datetime": command.start_datetime.isoformat(),
-                  "calculated_price": 0.0, "bookingStatus": "REJECTED"}
+        if command.start_datetime.astimezone(UTC).date() < datetime.now(UTC).date():
+            return {**result, "rejectionReason": "Trip date is in the past"}
         tariff = db.get(Tariff, command.tariff_id)
         if tariff is None:
             result["rejectionReason"] = "Тариф не найден"
@@ -73,11 +75,14 @@ def _cancellation_result(command: CancelCommand) -> dict:
     result = {"compositeBookingId": command.compositeBookingId, "bookingId": command.bookingId,
               "cancellationStatus": "REJECTED"}
     with SessionLocal() as db:
+        db.execute(text("SELECT pg_advisory_xact_lock(CAST(:id AS bigint))"), {"id": command.compositeBookingId})
         booking = db.get(Booking, command.bookingId)
         if booking is None:
             result["rejectionReason"] = "Бронирование не найдено"
         elif booking.composite_booking_id != command.compositeBookingId:
             result["rejectionReason"] = "Идентификатор общей операции не совпадает"
+        elif booking.booking_status == "CANCELLED":
+            result["cancellationStatus"] = "CANCELLED"
         elif booking.booking_status != "CONFIRMED":
             result["rejectionReason"] = "Отменить можно только подтвержденное бронирование"
         else:
@@ -97,11 +102,12 @@ async def _run_worker_session() -> None:
         bootstrap_servers=settings.kafka_bootstrap_servers,
         request_timeout_ms=15000,
         max_request_size=1048576,
+        acks="all",
         **security
     )
     consumer = AIOKafkaConsumer(settings.kafka_booking_topic, settings.kafka_cancel_topic,
         bootstrap_servers=settings.kafka_bootstrap_servers, group_id=settings.kafka_group_id,
-        enable_auto_commit=False, **security)
+        enable_auto_commit=False, auto_offset_reset="earliest", **security)
     producer_started = False
     consumer_started = False
     try:
@@ -111,22 +117,18 @@ async def _run_worker_session() -> None:
         consumer_started = True
         logger.info("Connected to Kafka at %s", settings.kafka_bootstrap_servers)
         async for message in consumer:
+            offset = {TopicPartition(message.topic, message.partition): message.offset + 1}
+            booking = message.topic == settings.kafka_booking_topic
             try:
-                payload = json.loads(message.value)
-                if message.topic == settings.kafka_booking_topic:
-                    result = _booking_result(BookCommand.model_validate(payload))
-                    topic = settings.kafka_status_topic
-                else:
-                    result = _cancellation_result(CancelCommand.model_validate(payload))
-                    topic = settings.kafka_cancellation_result_topic
-                await producer.send_and_wait(topic, json.dumps(result).encode())
-                await consumer.commit()
-            except (ValidationError, ValueError, TypeError) as exc:
-                logger.error("Dropping invalid Kafka message from %s: %s", message.topic, exc)
-                await consumer.commit()
-            except Exception:
-                logger.exception("Kafka message processing failed; it will be retried")
-                raise
+                command = (BookCommand if booking else CancelCommand).model_validate_json(message.value)
+            except ValidationError:
+                logger.warning("Invalid Kafka command %s:%s:%s", message.topic, message.partition, message.offset)
+                await consumer.commit(offset)
+                continue
+            topic = settings.kafka_status_topic if booking else settings.kafka_cancellation_result_topic
+            result = await asyncio.to_thread(_booking_result if booking else _cancellation_result, command)
+            await producer.send_and_wait(topic, json.dumps(result).encode(), key=str(command.compositeBookingId).encode())
+            await consumer.commit(offset)
     finally:
         try:
             if consumer_started:

@@ -1,9 +1,10 @@
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Annotated
 import asyncio
 import logging
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Path
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
@@ -36,21 +37,25 @@ app = FastAPI(title="Transfer Service", version="2.0.0", lifespan=lifespan)
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(_, exc: RequestValidationError):
-    return JSONResponse(status_code=400, content={"detail": exc.errors()})
+    return JSONResponse(status_code=400, content={"code": "INVALID_REQUEST", "message": exc.errors()[0]["msg"]})
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_, exc: HTTPException):
+    code = "NOT_FOUND" if exc.status_code == 404 else "INVALID_REQUEST"
+    return JSONResponse(status_code=exc.status_code, content={"code": code, "message": exc.detail})
 
 
 @app.post("/transfers/quote", response_model=TransferQuoteResponse, tags=["Transfers"])
 def get_transfer_quote(request: TransferQuoteRequest, db: Session = Depends(get_db)):
-    request_timezone = request.start_datetime.tzinfo
-    today = datetime.now(request_timezone).date() if request_timezone else datetime.now().date()
-    if request.start_datetime.date() < today:
+    if request.start_datetime.astimezone(UTC).date() < datetime.now(UTC).date():
         raise HTTPException(status_code=400, detail="Дата поездки не может быть раньше текущей даты")
     return calculate_quote(db, request)
 
 
-@app.get("/transfers/bookings/{booking_id}", response_model=TransferBookingResponse, tags=["Bookings"])
-def get_transfer_booking(booking_id: int, db: Session = Depends(get_db)):
-    booking = db.scalar(select(Booking).options(joinedload(Booking.tariff)).where(Booking.id == booking_id))
+@app.get("/transfers/bookings/{bookingId}", response_model=TransferBookingResponse, tags=["Bookings"])
+def get_transfer_booking(bookingId: Annotated[int, Path(gt=0, le=2**63 - 1)], db: Session = Depends(get_db)):
+    booking = db.scalar(select(Booking).options(joinedload(Booking.tariff)).where(Booking.id == bookingId))
     if booking is None:
         raise HTTPException(status_code=404, detail="Бронирование не найдено")
     return TransferBookingResponse(booking_id=booking.id, tariff_id=booking.tariff_id,

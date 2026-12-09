@@ -1,10 +1,10 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 
 class TransferQuoteRequest(BaseModel):
-    start_datetime: datetime
+    start_datetime: AwareDatetime
     start_latitude: float = Field(ge=-90, le=90)
     start_longitude: float = Field(ge=-180, le=180)
     end_latitude: float = Field(ge=-90, le=90)
