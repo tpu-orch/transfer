@@ -55,6 +55,20 @@ jobs:
             --json "{\"start_datetime\":\"$start\",\"start_latitude\":55.7558,\"start_longitude\":37.6173,\"end_latitude\":55.7658,\"end_longitude\":37.6273}" \
             | python3 -c 'import json, sys; data = json.load(sys.stdin); assert data["distance_km"] > 0 and data["tariffs"]'
 
+      - name: Check status of a cancelled booking
+        run: |
+          export COMPOSE_PROJECT_NAME="transfer-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          booking_id=$(docker compose exec -T postgres psql -U transfer -d transfer -v ON_ERROR_STOP=1 -Atq <<'SQL'
+          INSERT INTO bookings (
+            tariff_id, start_datetime, start_latitude, start_longitude,
+            end_latitude, end_longitude, calculated_price, booking_status
+          ) VALUES (1, now(), 55.7558, 37.6173, 55.7658, 37.6273, 108.45, 'CANCELLED')
+          RETURNING id;
+          SQL
+          )
+          curl --fail --silent --show-error "http://localhost:8000/transfers/bookings/$booking_id" \
+            | python3 -c 'import json, sys; data = json.load(sys.stdin); assert data["booking_id"] == int(sys.argv[1]) and data["booking_status"] == "CANCELLED"' "$booking_id"
+
       - name: stop services and remove test data
         if: always()
         run: |
