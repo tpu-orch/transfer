@@ -1,6 +1,7 @@
 import json
 import logging
 import asyncio
+import random
 import time
 from datetime import UTC, datetime
 
@@ -127,6 +128,7 @@ async def _run_worker_session() -> None:
                 continue
             topic = settings.kafka_status_topic if booking else settings.kafka_cancellation_result_topic
             result = await asyncio.to_thread(_booking_result if booking else _cancellation_result, command)
+            await asyncio.sleep(random.uniform(1, 3))
             await producer.send_and_wait(topic, json.dumps(result).encode(), key=str(command.compositeBookingId).encode())
             await consumer.commit(offset)
     finally:
